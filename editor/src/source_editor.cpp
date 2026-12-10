@@ -34,6 +34,9 @@ sptr_t elementColour(const QColor& c)
 
 constexpr int modificationMask = SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT;
 
+// The first indicator Scintilla leaves to containers; marks search matches.
+constexpr int searchIndicator = INDICATOR_CONTAINER;
+
 // Folds `next` into `last` when together they are one replacement. Covers typing over a selection
 // (delete, then insert at the same place) and input-method composition, where Scintilla inserts
 // the composing text, removes it, and inserts the next state or the result.
@@ -79,6 +82,14 @@ SourceEditor::SourceEditor(QWidget* parent) : ScintillaEditBase(parent)
                    Scintilla::FoldLevel) { onModified(type, position, length, text); });
     connect(this, &ScintillaEditBase::updateUi, this, &SourceEditor::onUpdateUi);
     connect(this, &ScintillaEditBase::linesAdded, this, &SourceEditor::updateLineNumberWidth);
+    connect(this, &ScintillaEditBase::zoom, this, [this] {
+        m_lineDigits = 0;
+        updateLineNumberWidth();
+    });
+    send(SCI_INDICSETSTYLE, searchIndicator, INDIC_ROUNDBOX);
+    send(SCI_INDICSETUNDER, searchIndicator, 1);
+    send(SCI_INDICSETALPHA, searchIndicator, 90);
+    send(SCI_INDICSETOUTLINEALPHA, searchIndicator, 220);
     applyLook();
 }
 
@@ -104,7 +115,8 @@ void SourceEditor::setDocument(DocumentViewModel* document)
     m_connections << connect(document, &DocumentViewModel::reset, this, &SourceEditor::loadText)
                   << connect(document, &DocumentViewModel::desynchronized, this, &SourceEditor::loadText)
                   << connect(document, &DocumentViewModel::editsReady, this, &SourceEditor::applyEdits)
-                  << connect(document, &DocumentViewModel::lineEndingsChanged, this, &SourceEditor::updateNewLine);
+                  << connect(document, &DocumentViewModel::lineEndingsChanged, this, &SourceEditor::updateNewLine)
+                  << connect(document, &DocumentViewModel::searchChanged, this, &SourceEditor::updateSearchMarks);
     send(SCI_SETREADONLY, 0);
     loadText();
 }
@@ -119,6 +131,26 @@ QByteArray SourceEditor::editorText() const
 bool SourceEditor::hasSelection() const
 {
     return send(SCI_GETSELECTIONEMPTY) == 0;
+}
+
+core::Range SourceEditor::selection() const
+{
+    return {static_cast<std::size_t>(send(SCI_GETSELECTIONSTART)), static_cast<std::size_t>(send(SCI_GETSELECTIONEND))};
+}
+
+QString SourceEditor::selectedLine() const
+{
+    const core::Range range = selection();
+    if (range.start == range.end || send(SCI_LINEFROMPOSITION, range.start) != send(SCI_LINEFROMPOSITION, range.end))
+        return {};
+    const auto* characters = reinterpret_cast<const char*>(send(SCI_GETRANGEPOINTER, range.start,
+                                                                 static_cast<sptr_t>(range.end - range.start)));
+    return QString::fromUtf8(characters, static_cast<qsizetype>(range.end - range.start));
+}
+
+int SourceEditor::lineCount() const
+{
+    return static_cast<int>(send(SCI_GETLINECOUNT));
 }
 
 void SourceEditor::setContextActions(const QList<QAction*>& actions)
@@ -234,10 +266,11 @@ void SourceEditor::loadText()
     m_applying = false;
     updateNewLine();
     updateLineNumberWidth();
+    updateSearchMarks();
     onUpdateUi(Scintilla::Update::Selection);
 }
 
-void SourceEditor::applyEdits(const std::vector<core::Edit>& edits)
+void SourceEditor::applyEdits(const std::vector<core::Edit>& edits, bool moveCaret)
 {
     if (!m_pending.empty()) {
         // An action of the user's not yet reported would land in the wrong place. The session is
@@ -255,8 +288,124 @@ void SourceEditor::applyEdits(const std::vector<core::Edit>& edits)
     }
     send(SCI_EMPTYUNDOBUFFER);
     m_applying = false;
-    if (!edits.empty())
+    if (!edits.empty() && moveCaret)
         send(SCI_GOTOPOS, caret);
+}
+
+// ---- Search ----------------------------------------------------------------------------------
+
+void SourceEditor::updateSearchMarks()
+{
+    // Marks of an older result have moved with the edits since; keep them until the new one.
+    if (m_document && !m_document->searchQuery().pattern.empty() && !m_document->isSearchCurrent())
+        return;
+    send(SCI_SETINDICATORCURRENT, searchIndicator);
+    send(SCI_INDICATORCLEARRANGE, 0, send(SCI_GETLENGTH));
+    if (!m_document)
+        return;
+    for (const core::Range& m : m_document->searchMatches())
+        send(SCI_INDICATORFILLRANGE, m.start, static_cast<sptr_t>(m.end - m.start));
+}
+
+void SourceEditor::showLine(std::size_t position)
+{
+    // A line off screen is brought to the middle, so what surrounds it shows too.
+    const auto line = send(SCI_LINEFROMPOSITION, position);
+    const auto visible = send(SCI_VISIBLEFROMDOCLINE, static_cast<uptr_t>(line));
+    const auto first = send(SCI_GETFIRSTVISIBLELINE);
+    const auto onScreen = send(SCI_LINESONSCREEN);
+    if (visible < first || visible >= first + onScreen)
+        send(SCI_SETFIRSTVISIBLELINE, static_cast<uptr_t>(std::max<sptr_t>(0, visible - onScreen / 2)));
+}
+
+void SourceEditor::select(const core::Range& range)
+{
+    flushPending();
+    if (m_document)
+        m_document->breakTyping();
+    showLine(range.start);
+    send(SCI_SETSEL, range.start, static_cast<sptr_t>(range.end));
+    send(SCI_SCROLLRANGE, range.start, static_cast<sptr_t>(range.end));
+}
+
+int SourceEditor::selectMatch(bool forward, bool* wrapped)
+{
+    if (wrapped)
+        *wrapped = false;
+    if (!m_document || m_document->searchMatches().empty())
+        return -1;
+    const std::vector<core::Range>& matches = m_document->searchMatches();
+    const core::Range current = selection();
+    std::size_t index = 0;
+    if (forward) {
+        const auto next = std::ranges::lower_bound(matches, current.end, {}, &core::Range::start);
+        const bool wrap = next == matches.end();
+        index = wrap ? 0 : static_cast<std::size_t>(next - matches.begin());
+        if (wrapped)
+            *wrapped = wrap;
+    } else {
+        // The first match ending after the selection's start; the one before it is the previous.
+        const auto after = std::ranges::upper_bound(matches, current.start, {}, &core::Range::end);
+        const bool wrap = after == matches.begin();
+        index = wrap ? matches.size() - 1 : static_cast<std::size_t>(after - matches.begin()) - 1;
+        if (wrapped)
+            *wrapped = wrap;
+    }
+    select(matches[index]);
+    return static_cast<int>(index);
+}
+
+int SourceEditor::selectMatchFrom(std::size_t position)
+{
+    if (!m_document || m_document->searchMatches().empty())
+        return -1;
+    const std::vector<core::Range>& matches = m_document->searchMatches();
+    const auto next = std::ranges::lower_bound(matches, position, {}, &core::Range::start);
+    const std::size_t index = next == matches.end() ? 0 : static_cast<std::size_t>(next - matches.begin());
+    select(matches[index]);
+    return static_cast<int>(index);
+}
+
+int SourceEditor::currentMatchIndex() const
+{
+    if (!m_document)
+        return -1;
+    const std::vector<core::Range>& matches = m_document->searchMatches();
+    const core::Range current = selection();
+    const auto found = std::ranges::lower_bound(matches, current.start, {}, &core::Range::start);
+    return found != matches.end() && *found == current ? static_cast<int>(found - matches.begin()) : -1;
+}
+
+void SourceEditor::goToLine(int line)
+{
+    const auto count = send(SCI_GETLINECOUNT);
+    const auto target = std::clamp<sptr_t>(line - 1, 0, count - 1);
+    const auto position = send(SCI_POSITIONFROMLINE, static_cast<uptr_t>(target));
+    flushPending();
+    if (m_document)
+        m_document->breakTyping();
+    showLine(static_cast<std::size_t>(position));
+    send(SCI_GOTOPOS, static_cast<uptr_t>(position));
+}
+
+void SourceEditor::setWordWrap(bool wrap)
+{
+    send(SCI_SETWRAPMODE, wrap ? SC_WRAP_WORD : SC_WRAP_NONE);
+}
+
+bool SourceEditor::wordWrap() const
+{
+    return send(SCI_GETWRAPMODE) != SC_WRAP_NONE;
+}
+
+void SourceEditor::setZoomLevel(int level)
+{
+    send(SCI_SETZOOM, static_cast<uptr_t>(std::clamp(level, -10, 20)));
+}
+
+int SourceEditor::zoomLevel() const
+{
+    return static_cast<int>(send(SCI_GETZOOM));
 }
 
 // ---- Commands ---------------------------------------------------------------------------------
@@ -425,6 +574,7 @@ void SourceEditor::applyLook()
                               SC_ELEMENT_SELECTION_SECONDARY_BACK})
         send(SCI_SETELEMENTCOLOUR, static_cast<uptr_t>(element), elementColour(p.color(QPalette::Button)));
     send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_WHITE_SPACE, elementColour(p.color(QPalette::PlaceholderText)));
+    send(SCI_INDICSETFORE, searchIndicator, styleColour(p.color(QPalette::Highlight)));
 
     m_lineDigits = 0;
     updateLineNumberWidth();

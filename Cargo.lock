@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "jupiter_bridge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jupiter_document",
  "tempfile",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "jupiter_document"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "encoding_rs",
  "regex",

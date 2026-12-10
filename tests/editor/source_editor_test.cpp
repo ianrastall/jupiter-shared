@@ -1,5 +1,9 @@
+#include <jupiter/document_tabs.hpp>
 #include <jupiter/document_view_model.hpp>
+#include <jupiter/find_bar.hpp>
+#include <jupiter/message_strip.hpp>
 #include <jupiter/source_editor.hpp>
+#include <jupiter/workspace_view_model.hpp>
 
 #include <ILexer.h>
 #include <Lexilla.h>
@@ -11,7 +15,10 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QInputMethodEvent>
+#include <QCheckBox>
 #include <QKeyEvent>
+#include <QLineEdit>
+#include <QPushButton>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -294,6 +301,195 @@ TEST_CASE("Measure opening and typing", "[.measure]")
                     static_cast<long long>(shown), static_cast<long long>(painted), perKey,
                     static_cast<long long>(savedIn));
     }
+}
+
+namespace {
+
+using jupiter::core::Range;
+
+void waitForSearch(DocumentViewModel& document)
+{
+    QSignalSpy changed(&document, &DocumentViewModel::searchChanged);
+    while (!document.isSearchCurrent())
+        REQUIRE(changed.wait(5000));
+    QCoreApplication::processEvents();
+}
+
+template <typename T>
+T* childNamed(QWidget& parent, const QString& name)
+{
+    T* found = nullptr;
+    for (T* child : parent.findChildren<T*>()) {
+        if (child->accessibleName() == name || child->property("text").toString().remove(QLatin1Char('&')) == name)
+            found = child;
+    }
+    REQUIRE(found != nullptr);
+    return found;
+}
+
+} // namespace
+
+TEST_CASE("The find bar selects as you type, steps, wraps and replaces", "[editor][find]")
+{
+    Fixture f;
+    f.type(QStringLiteral("one two one three one"));
+    f.editor.goToLine(1);
+    jupiter::FindBar bar;
+    bar.setEditor(&f.editor);
+    bar.showFind();
+    auto* field = childNamed<QLineEdit>(bar, QStringLiteral("Find"));
+    QTest::keyClicks(field, QStringLiteral("one"));
+    waitForSearch(f.document);
+    CHECK(f.editor.selection() == Range{0, 3});
+    CHECK(bar.countText() == QStringLiteral("1 of 3"));
+
+    bar.findNext();
+    CHECK(f.editor.selection() == Range{8, 11});
+    CHECK(bar.countText() == QStringLiteral("2 of 3"));
+    bar.findNext();
+    QSignalSpy message(&bar, &jupiter::FindBar::message);
+    bar.findNext();
+    CHECK(f.editor.selection() == Range{0, 3});
+    REQUIRE(message.count() == 1);
+    CHECK(message.first().at(0).toString() == QStringLiteral("Continued from the start"));
+    bar.findPrevious();
+    CHECK(f.editor.selection() == Range{18, 21});
+
+    bar.showReplace();
+    childNamed<QLineEdit>(bar, QStringLiteral("Replace with"))->setText(QStringLiteral("1"));
+    bar.replaceOne();
+    waitForSearch(f.document);
+    CHECK(f.document.text() == QByteArray("one two one three 1"));
+    CHECK(f.editor.selection() == Range{0, 3});
+    CHECK(f.inStep());
+
+    bar.replaceAll();
+    REQUIRE(message.wait(5000));
+    CHECK(message.last().at(0).toString() == QStringLiteral("Replaced 2 matches"));
+    CHECK(f.document.text() == QByteArray("1 two 1 three 1"));
+    CHECK(f.inStep());
+    f.editor.undo();
+    CHECK(f.document.text() == QByteArray("one two one three 1"));
+    CHECK(f.inStep());
+
+    childNamed<QCheckBox>(bar, QStringLiteral("Regular expression"))->setChecked(true);
+    field->setText({});
+    QTest::keyClicks(field, QStringLiteral("("));
+    waitForSearch(f.document);
+    CHECK(bar.countText() == QStringLiteral("Not a valid pattern"));
+
+    bar.close();
+    CHECK(bar.isHidden());
+    CHECK(f.document.searchQuery().pattern.empty());
+}
+
+TEST_CASE("Document tabs follow the workspace and report changes on disk", "[editor][tabs]")
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath(QStringLiteral("file.txt"));
+    writeFile(path, "first\n");
+    jupiter::WorkspaceViewModel workspace;
+    jupiter::DocumentTabs tabs(&workspace);
+    tabs.resize(800, 600);
+    tabs.show();
+    QCoreApplication::processEvents();
+    REQUIRE(tabs.count() == 1);
+    CHECK(tabs.tabText(0) == QStringLiteral("Untitled"));
+
+    DocumentViewModel* document = workspace.open(path);
+    QSignalSpy opened(document, &DocumentViewModel::opened);
+    REQUIRE(opened.wait(5000));
+    CHECK(tabs.count() == 1);
+    CHECK(tabs.tabText(0) == QStringLiteral("file.txt"));
+    CHECK(tabs.editor(0)->editorText() == QByteArray("first\n"));
+
+    workspace.newDocument();
+    CHECK(tabs.count() == 2);
+    CHECK(tabs.currentIndex() == 1);
+    tabs.setWordWrap(true);
+    CHECK(tabs.editor(0)->wordWrap());
+    CHECK(tabs.editor(1)->wordWrap());
+    tabs.setCurrentIndex(0);
+    CHECK(workspace.currentIndex() == 0);
+
+    QTest::keyClicks(tabs.editor(0), QStringLiteral("mine "));
+    CHECK(document->text() == QByteArray("mine first\n"));
+    CHECK(tabs.tabText(0) == QStringLiteral("*file.txt"));
+
+    writeFile(path, "changed elsewhere\n");
+    document->checkDisk();
+    jupiter::MessageStrip* strip = tabs.strip(0);
+    REQUIRE_FALSE(strip->isHidden());
+    CHECK(strip->title() == QStringLiteral("file.txt changed on disk"));
+    QSignalSpy reloaded(document, &DocumentViewModel::reloaded);
+    childNamed<QPushButton>(*strip, QStringLiteral("Reload"))->click();
+    REQUIRE(reloaded.wait(5000));
+    CHECK(strip->isHidden());
+    CHECK(tabs.editor(0)->editorText() == QByteArray("changed elsewhere\n"));
+    CHECK(tabs.tabText(0) == QStringLiteral("file.txt"));
+    tabs.editor(0)->undo();
+    CHECK(tabs.editor(0)->editorText() == QByteArray("mine first\n"));
+
+    QSignalSpy close(&tabs, &jupiter::DocumentTabs::closeRequested);
+    emit tabs.tabCloseRequested(1);
+    CHECK(close.count() == 1);
+    workspace.close(1);
+    CHECK(tabs.count() == 1);
+    CHECK(tabs.currentEditor() == tabs.editor(0));
+}
+
+TEST_CASE("Measure search, replace, conversion and reload", "[.measure]")
+{
+    QTemporaryDir dir;
+    QByteArray lines;
+    for (int i = 0; lines.size() < 100 * 1024 * 1024; ++i)
+        lines += QByteArray("Line ") + QByteArray::number(i) + " of a large text file, with some words to fill it out.\r\n";
+    const QString path = dir.filePath(QStringLiteral("large.txt"));
+    writeFile(path, lines);
+    Fixture f;
+    f.open(path);
+    QCoreApplication::processEvents();
+    QElapsedTimer timer;
+
+    const auto timeSearch = [&](const jupiter::core::Query& query) {
+        timer.restart();
+        f.document.setSearch(query);
+        waitForSearch(f.document);
+        std::printf("search \"%s\"%s: %zu matches%s in %lld ms\n", query.pattern.c_str(), query.regex ? " (regex)" : "",
+                    f.document.searchMatches().size(), f.document.searchTruncated() ? " (limit)" : "",
+                    static_cast<long long>(timer.elapsed()));
+    };
+    timeSearch({"Line 1234567 ", false, true, false});
+    timeSearch({"words", false, false, true});
+    timeSearch({R"(Line \d+99 of)", true, true, false});
+    f.document.clearSearch();
+
+    timer.restart();
+    QSignalSpy replaced(&f.document, &DocumentViewModel::replacedAll);
+    f.document.replaceAll({"words", false, true, false}, QStringLiteral("terms"));
+    REQUIRE(replaced.wait(60000));
+    std::printf("replace all: %d replacements in %lld ms\n", replaced.first().at(0).toInt(),
+                static_cast<long long>(timer.elapsed()));
+    CHECK(f.inStep());
+
+    timer.restart();
+    REQUIRE(f.document.convertLineEndings(jupiter::core::LineEnding::Lf));
+    std::printf("convert to LF: %lld ms\n", static_cast<long long>(timer.elapsed()));
+    CHECK(f.inStep());
+
+    timer.restart();
+    f.editor.undo();
+    f.editor.undo();
+    std::printf("undo both: %lld ms\n", static_cast<long long>(timer.elapsed()));
+    CHECK(f.inStep());
+
+    writeFile(path, lines + "One more line.\r\n");
+    timer.restart();
+    QSignalSpy reloaded(&f.document, &DocumentViewModel::reloaded);
+    f.document.reload();
+    REQUIRE(reloaded.wait(60000));
+    std::printf("reload after an append: %lld ms\n", static_cast<long long>(timer.elapsed()));
+    CHECK(f.inStep());
 }
 
 int main(int argc, char* argv[])

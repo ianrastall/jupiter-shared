@@ -132,3 +132,46 @@ TEST_CASE("Failures carry a kind and a message", "[core]")
     CHECK(refused.error().message.find("U+2603") != std::string::npos);
     CHECK(document->path().empty());
 }
+
+TEST_CASE("Search, replace, conversion and reload go through the wrapper", "[core]")
+{
+    auto document = Document::create("one two one\r\n");
+    REQUIRE(document);
+    const jupiter::core::Query query{"one", false, true, true};
+
+    auto search = document->beginSearch(query);
+    REQUIRE(search);
+    search->run();
+    using Range = jupiter::core::Range;
+    CHECK(search->matches() == std::vector<Range>{{0, 3}, {8, 11}});
+    CHECK_FALSE(search->truncated());
+    CHECK(document->beginSearch({"(", true, false, false}).error().kind == ErrorKind::InvalidArgument);
+
+    auto replace = document->beginReplaceAll(query, "1");
+    REQUIRE(replace);
+    replace->run();
+    auto replaced = document->finishReplaceAll(*replace);
+    REQUIRE(replaced);
+    CHECK(replaced->count == 2);
+    CHECK(document->text() == "1 two 1\r\n");
+    CHECK(document->replaceMatch(query, "x", 0, 1).error().kind == ErrorKind::InvalidArgument);
+
+    REQUIRE(document->convertLineEndings(jupiter::core::LineEnding::Lf));
+    CHECK(document->text() == "1 two 1\n");
+    CHECK(document->diskState() == jupiter::core::DiskState::Unchanged);
+    CHECK(document->beginReload().error().kind == ErrorKind::InvalidArgument);
+
+    const TempDir dir;
+    const fs::path path = dir.path / "reload.txt";
+    std::ofstream(path, std::ios::binary) << "disk";
+    auto opened = Document::open(utf8(path));
+    REQUIRE(opened);
+    std::ofstream(path, std::ios::binary) << "disk, changed";
+    CHECK(opened->diskState() == jupiter::core::DiskState::Changed);
+    auto reload = opened->beginReload();
+    REQUIRE(reload);
+    reload->run();
+    REQUIRE(opened->finishReload(*reload));
+    CHECK(opened->text() == "disk, changed");
+    CHECK_FALSE(opened->state().dirty);
+}

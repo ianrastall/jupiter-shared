@@ -11,7 +11,8 @@
      owns its edits and their text, freed by jc_edit_list_free.
    - Every function catches panics and returns a status. On failure jc_last_error describes it
      until the next failure on the same thread.
-   - A document is used by one thread at a time. A save job runs on any thread. */
+   - A document is used by one thread at a time. Save, search, replace and reload jobs run on any
+     thread: begin and finish on the document's thread, run anywhere. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -35,13 +36,17 @@ enum {
 };
 
 enum {
-    JC_ENCODING_KEEP = -1, /* jc_save_begin: the document's own encoding */
+    JC_ENCODING_KEEP = -1, /* jc_save_begin: the document's own; jc_reload_begin: detect */
     JC_ENCODING_UTF8 = 0,
     JC_ENCODING_UTF8_BOM = 1,
     JC_ENCODING_UTF16_LE = 2,
     JC_ENCODING_UTF16_BE = 3,
     JC_ENCODING_WINDOWS_1252 = 4
 };
+
+enum { JC_DISK_UNCHANGED = 0, JC_DISK_CHANGED = 1, JC_DISK_MISSING = 2 };
+
+enum { JC_LINE_ENDING_CRLF = 0, JC_LINE_ENDING_LF = 1, JC_LINE_ENDING_CR = 2 };
 
 typedef struct jc_str {
     const char* data;
@@ -77,8 +82,26 @@ typedef struct jc_document_state {
     uint8_t lossy; /* decoding replaced invalid bytes */
 } jc_document_state;
 
+/* A search or replace query. A plain pattern matches literally; a regular expression uses the
+   Rust regex crate's syntax. */
+typedef struct jc_query {
+    jc_str pattern;
+    uint8_t regex;
+    uint8_t match_case;
+    uint8_t whole_word;
+} jc_query;
+
+/* A byte range of the text. */
+typedef struct jc_range {
+    size_t start;
+    size_t end;
+} jc_range;
+
 typedef struct jc_document jc_document;
 typedef struct jc_save jc_save;
+typedef struct jc_search jc_search;
+typedef struct jc_replace jc_replace;
+typedef struct jc_reload jc_reload;
 
 jc_str jc_last_error(void) JC_NOEXCEPT;
 
@@ -114,6 +137,42 @@ jc_status jc_save_begin(jc_document* document, jc_str path, int32_t encoding, jc
 jc_status jc_save_run(jc_save* save) JC_NOEXCEPT;
 jc_status jc_save_finish(jc_document* document, jc_save* save) JC_NOEXCEPT;
 void jc_save_destroy(jc_save* save) JC_NOEXCEPT;
+
+/* Whether another program changed or removed the file: a JC_DISK_* value. */
+jc_status jc_document_disk_state(jc_document* document, int32_t* out) JC_NOEXCEPT;
+/* Keeps the current text after the file changed on disk, so that change is reported once. */
+void jc_document_acknowledge_disk(jc_document* document) JC_NOEXCEPT;
+/* Changes every line break to a JC_LINE_ENDING_* kind as one undo step. */
+jc_status jc_document_convert_line_endings(jc_document* document, int32_t kind, jc_edit_list** out) JC_NOEXCEPT;
+/* Replaces the match at start..end, which must still be a whole match of the query. With a regular
+   expression, $1 and ${name} in the replacement expand groups. */
+jc_status jc_document_replace_match(jc_document* document, const jc_query* query, jc_str replacement, size_t start,
+                                    size_t end, jc_edit_list** out) JC_NOEXCEPT;
+
+/* Every match in a copy of the text, at most 100,000. Begin fails at once with
+   JC_INVALID_ARGUMENT, and says why, when the pattern is empty or invalid. The matches stay valid
+   until the search is destroyed. */
+jc_status jc_search_begin(jc_document* document, const jc_query* query, jc_search** out) JC_NOEXCEPT;
+jc_status jc_search_run(jc_search* search) JC_NOEXCEPT;
+jc_status jc_search_results(jc_search* search, const jc_range** matches, size_t* count, uint8_t* truncated,
+                            uint64_t* revision) JC_NOEXCEPT;
+void jc_search_destroy(jc_search* search) JC_NOEXCEPT;
+
+/* Replace all, computed on a copy and applied as one undo step; finish returns JC_STALE when the
+   document changed meanwhile. */
+jc_status jc_replace_begin(jc_document* document, const jc_query* query, jc_str replacement,
+                           jc_replace** out) JC_NOEXCEPT;
+jc_status jc_replace_run(jc_replace* replace) JC_NOEXCEPT;
+jc_status jc_replace_finish(jc_document* document, jc_replace* replace, jc_edit_list** out,
+                            size_t* replaced) JC_NOEXCEPT;
+void jc_replace_destroy(jc_replace* replace) JC_NOEXCEPT;
+
+/* Reads the file again. Finish applies its text as one undo step and marks it saved; JC_STALE when
+   the document changed meanwhile, JC_IO when the file could not be read. */
+jc_status jc_reload_begin(jc_document* document, int32_t encoding, jc_reload** out) JC_NOEXCEPT;
+jc_status jc_reload_run(jc_reload* reload) JC_NOEXCEPT;
+jc_status jc_reload_finish(jc_document* document, jc_reload* reload, jc_edit_list** out) JC_NOEXCEPT;
+void jc_reload_destroy(jc_reload* reload) JC_NOEXCEPT;
 
 #ifdef __cplusplus
 }

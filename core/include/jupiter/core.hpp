@@ -34,7 +34,36 @@ enum class Encoding : std::int32_t {
     Windows1252 = JC_ENCODING_WINDOWS_1252,
 };
 
-enum class LineEnding { CrLf, Lf, Cr };
+enum class LineEnding : std::int32_t {
+    CrLf = JC_LINE_ENDING_CRLF,
+    Lf = JC_LINE_ENDING_LF,
+    Cr = JC_LINE_ENDING_CR,
+};
+
+// The document's file compared with what was last read or written.
+enum class DiskState : std::int32_t {
+    Unchanged = JC_DISK_UNCHANGED,
+    Changed = JC_DISK_CHANGED,
+    Missing = JC_DISK_MISSING,
+};
+
+// A search or replace query.
+struct Query {
+    std::string pattern;
+    bool regex = false;
+    bool matchCase = false;
+    bool wholeWord = false;
+
+    friend bool operator==(const Query&, const Query&) = default;
+};
+
+// A byte range of the text.
+struct Range {
+    std::size_t start = 0;
+    std::size_t end = 0;
+
+    friend bool operator==(const Range&, const Range&) = default;
+};
 
 struct Error {
     ErrorKind kind = ErrorKind::Internal;
@@ -141,6 +170,18 @@ struct SaveDeleter {
     void operator()(jc_save* s) const noexcept { jc_save_destroy(s); }
 };
 
+struct SearchDeleter {
+    void operator()(jc_search* s) const noexcept { jc_search_destroy(s); }
+};
+
+struct ReplaceDeleter {
+    void operator()(jc_replace* r) const noexcept { jc_replace_destroy(r); }
+};
+
+struct ReloadDeleter {
+    void operator()(jc_reload* r) const noexcept { jc_reload_destroy(r); }
+};
+
 struct EditListDeleter {
     void operator()(jc_edit_list* l) const noexcept { jc_edit_list_free(l); }
 };
@@ -155,6 +196,12 @@ inline std::vector<Edit> takeEdits(jc_edit_list* raw)
     for (const jc_edit& e : std::span(list->edits, list->count))
         edits.push_back({e.start, e.removed, out(e.inserted)});
     return edits;
+}
+
+inline jc_query query(const Query& q) noexcept
+{
+    return {in(q.pattern), static_cast<std::uint8_t>(q.regex), static_cast<std::uint8_t>(q.matchCase),
+            static_cast<std::uint8_t>(q.wholeWord)};
 }
 
 inline std::vector<jc_edit> views(std::span<const Edit> edits)
@@ -189,6 +236,80 @@ private:
     friend class Document;
     explicit SaveJob(jc_save* handle) noexcept : m_handle(handle) {}
     std::unique_ptr<jc_save, detail::SaveDeleter> m_handle;
+};
+
+// Every match of a query in a copy of the text. run() may be called on any thread.
+class SearchJob {
+public:
+    SearchJob() = default;
+
+    [[nodiscard]] bool valid() const noexcept { return m_handle != nullptr; }
+    void run() noexcept { jc_search_run(m_handle.get()); }
+
+    // Byte ranges in ascending order, at most 100,000.
+    [[nodiscard]] std::vector<Range> matches() const
+    {
+        const jc_range* raw = nullptr;
+        std::size_t count = 0;
+        std::uint8_t truncated = 0;
+        std::uint64_t revision = 0;
+        jc_search_results(m_handle.get(), &raw, &count, &truncated, &revision);
+        std::vector<Range> out;
+        out.reserve(count);
+        for (const jc_range& r : std::span(raw, count))
+            out.push_back({r.start, r.end});
+        return out;
+    }
+
+    // Whether there were more matches than were returned.
+    [[nodiscard]] bool truncated() const noexcept
+    {
+        const jc_range* raw = nullptr;
+        std::size_t count = 0;
+        std::uint8_t truncated = 0;
+        std::uint64_t revision = 0;
+        jc_search_results(m_handle.get(), &raw, &count, &truncated, &revision);
+        return truncated != 0;
+    }
+
+private:
+    friend class Document;
+    explicit SearchJob(jc_search* handle) noexcept : m_handle(handle) {}
+    std::unique_ptr<jc_search, detail::SearchDeleter> m_handle;
+};
+
+// Replace all, computed on a copy of the text. run() may be called on any thread.
+class ReplaceJob {
+public:
+    ReplaceJob() = default;
+
+    [[nodiscard]] bool valid() const noexcept { return m_handle != nullptr; }
+    void run() noexcept { jc_replace_run(m_handle.get()); }
+
+private:
+    friend class Document;
+    explicit ReplaceJob(jc_replace* handle) noexcept : m_handle(handle) {}
+    std::unique_ptr<jc_replace, detail::ReplaceDeleter> m_handle;
+};
+
+// The document's file read again. run() may be called on any thread.
+class ReloadJob {
+public:
+    ReloadJob() = default;
+
+    [[nodiscard]] bool valid() const noexcept { return m_handle != nullptr; }
+    void run() noexcept { jc_reload_run(m_handle.get()); }
+
+private:
+    friend class Document;
+    explicit ReloadJob(jc_reload* handle) noexcept : m_handle(handle) {}
+    std::unique_ptr<jc_reload, detail::ReloadDeleter> m_handle;
+};
+
+// The edits a Replace all applied and how many matches it replaced.
+struct Replaced {
+    std::vector<Edit> edits;
+    std::size_t count = 0;
 };
 
 // One open document. Used by one thread at a time; it may move between threads.
@@ -304,6 +425,89 @@ public:
             return std::unexpected(job.error());
         job->run();
         return finishSave(*job);
+    }
+
+    [[nodiscard]] DiskState diskState() const noexcept
+    {
+        std::int32_t raw = JC_DISK_UNCHANGED;
+        jc_document_disk_state(m_handle.get(), &raw);
+        return static_cast<DiskState>(raw);
+    }
+
+    // Keeps the current text after the file changed on disk, so that change is reported once.
+    void acknowledgeDisk() noexcept { jc_document_acknowledge_disk(m_handle.get()); }
+
+    // Changes every line break to `kind` as one undo step; returns the edits for the control.
+    Result<std::vector<Edit>> convertLineEndings(LineEnding kind)
+    {
+        jc_edit_list* list = nullptr;
+        if (const jc_status s =
+                jc_document_convert_line_endings(m_handle.get(), static_cast<std::int32_t>(kind), &list);
+            s != JC_OK)
+            return std::unexpected(detail::lastError(s));
+        return detail::takeEdits(list);
+    }
+
+    // Replaces the match at start..end, which must still be a whole match of the query.
+    Result<std::vector<Edit>> replaceMatch(const Query& query, std::string_view replacement, std::size_t start,
+                                           std::size_t end)
+    {
+        const jc_query raw = detail::query(query);
+        jc_edit_list* list = nullptr;
+        if (const jc_status s =
+                jc_document_replace_match(m_handle.get(), &raw, detail::in(replacement), start, end, &list);
+            s != JC_OK)
+            return std::unexpected(detail::lastError(s));
+        return detail::takeEdits(list);
+    }
+
+    // Fails at once, saying why, when the pattern is empty or invalid.
+    Result<SearchJob> beginSearch(const Query& query)
+    {
+        const jc_query raw = detail::query(query);
+        jc_search* job = nullptr;
+        if (const jc_status s = jc_search_begin(m_handle.get(), &raw, &job); s != JC_OK)
+            return std::unexpected(detail::lastError(s));
+        return SearchJob(job);
+    }
+
+    Result<ReplaceJob> beginReplaceAll(const Query& query, std::string_view replacement)
+    {
+        const jc_query raw = detail::query(query);
+        jc_replace* job = nullptr;
+        if (const jc_status s = jc_replace_begin(m_handle.get(), &raw, detail::in(replacement), &job); s != JC_OK)
+            return std::unexpected(detail::lastError(s));
+        return ReplaceJob(job);
+    }
+
+    // Applies the replacements as one undo step; ErrorKind::Stale when the text changed meanwhile.
+    Result<Replaced> finishReplaceAll(ReplaceJob& job)
+    {
+        jc_edit_list* list = nullptr;
+        std::size_t count = 0;
+        if (const jc_status s = jc_replace_finish(m_handle.get(), job.m_handle.get(), &list, &count); s != JC_OK)
+            return std::unexpected(detail::lastError(s));
+        return Replaced{detail::takeEdits(list), count};
+    }
+
+    // Reads the file again, decoded as `encoding` or, with none, as detected.
+    Result<ReloadJob> beginReload(std::optional<Encoding> encoding = {})
+    {
+        jc_reload* job = nullptr;
+        const std::int32_t code = encoding ? static_cast<std::int32_t>(*encoding) : JC_ENCODING_KEEP;
+        if (const jc_status s = jc_reload_begin(m_handle.get(), code, &job); s != JC_OK)
+            return std::unexpected(detail::lastError(s));
+        return ReloadJob(job);
+    }
+
+    // Applies the file's text as one undo step and marks it saved; ErrorKind::Stale when the text
+    // changed meanwhile.
+    Result<std::vector<Edit>> finishReload(ReloadJob& job)
+    {
+        jc_edit_list* list = nullptr;
+        if (const jc_status s = jc_reload_finish(m_handle.get(), job.m_handle.get(), &list); s != JC_OK)
+            return std::unexpected(detail::lastError(s));
+        return detail::takeEdits(list);
     }
 
 private:

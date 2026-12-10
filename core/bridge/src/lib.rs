@@ -19,7 +19,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr;
 
-use jupiter_document::{Document, DocumentError, Edit, Encoding, SaveJob, SessionError, Unit};
+use jupiter_document::{
+    DiskState, Document, DocumentError, Edit, Encoding, LineEnding, Query, ReloadJob, ReplaceJob, SaveJob, SearchJob,
+    SessionError, Unit,
+};
 
 pub type JcStatus = i32;
 
@@ -36,8 +39,16 @@ pub const JC_ENCODING_UTF8_BOM: i32 = 1;
 pub const JC_ENCODING_UTF16_LE: i32 = 2;
 pub const JC_ENCODING_UTF16_BE: i32 = 3;
 pub const JC_ENCODING_WINDOWS_1252: i32 = 4;
-/// For `jc_save_begin`: keep the document's own encoding.
+/// For `jc_save_begin`: keep the document's own encoding. For `jc_reload_begin`: detect it.
 pub const JC_ENCODING_KEEP: i32 = -1;
+
+pub const JC_DISK_UNCHANGED: i32 = 0;
+pub const JC_DISK_CHANGED: i32 = 1;
+pub const JC_DISK_MISSING: i32 = 2;
+
+pub const JC_LINE_ENDING_CRLF: i32 = 0;
+pub const JC_LINE_ENDING_LF: i32 = 1;
+pub const JC_LINE_ENDING_CR: i32 = 2;
 
 /// A UTF-8 string: pointer and byte length, not NUL-terminated.
 #[repr(C)]
@@ -106,6 +117,37 @@ pub struct JcDocumentState {
     pub can_redo: u8,
     /// Decoding replaced invalid bytes, so saving would not reproduce the file.
     pub lossy: u8,
+}
+
+/// A search or replace query.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct JcQuery {
+    pub pattern: JcStr,
+    pub regex: u8,
+    pub match_case: u8,
+    pub whole_word: u8,
+}
+
+/// A byte range of the text.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct JcRange {
+    pub start: usize,
+    pub end: usize,
+}
+
+pub struct JcSearch {
+    job: SearchJob,
+    ranges: Vec<JcRange>,
+}
+
+pub struct JcReplace {
+    job: ReplaceJob,
+}
+
+pub struct JcReload {
+    job: ReloadJob,
 }
 
 pub struct JcDocument {
@@ -231,6 +273,26 @@ fn encoding_of(code: i32) -> Result<Option<Encoding>, Failure> {
         JC_ENCODING_WINDOWS_1252 => Encoding::Windows1252,
         _ => return Err(Failure::invalid("Unknown encoding.")),
     }))
+}
+
+unsafe fn read_query(query: *const JcQuery) -> Result<Query, Failure> {
+    let q = unsafe { query.as_ref() }.ok_or_else(|| Failure::invalid("The query is null."))?;
+    Ok(Query {
+        pattern: unsafe { q.pattern.read() }?.to_owned(),
+        regex: q.regex != 0,
+        match_case: q.match_case != 0,
+        whole_word: q.whole_word != 0,
+    })
+}
+
+unsafe fn job<'a, T>(handle: *mut T, what: &str) -> Result<&'a mut T, Failure> {
+    unsafe { handle.as_mut() }.ok_or_else(|| Failure::invalid(&format!("The {what} is null.")))
+}
+
+unsafe fn destroy<T>(handle: *mut T) {
+    if !handle.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(handle) })));
+    }
 }
 
 fn wrap(document: Document) -> *mut JcDocument {
@@ -451,6 +513,203 @@ pub unsafe extern "C" fn jc_save_destroy(save: *mut JcSave) {
     }
 }
 
+/// Whether another program changed or removed the document's file: a `JC_DISK_*` value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jc_document_disk_state(handle: *mut JcDocument, out: *mut i32) -> JcStatus {
+    guard(|| {
+        let state = match unsafe { document(handle) }?.document.disk_state() {
+            DiskState::Unchanged => JC_DISK_UNCHANGED,
+            DiskState::Changed => JC_DISK_CHANGED,
+            DiskState::Missing => JC_DISK_MISSING,
+        };
+        unsafe { write_out(out, state) }
+    })
+}
+
+/// Keeps the current text after the file changed on disk, so that change is reported once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jc_document_acknowledge_disk(handle: *mut JcDocument) {
+    if let Some(d) = unsafe { handle.as_mut() } {
+        let _ = catch_unwind(AssertUnwindSafe(|| d.document.acknowledge_disk()));
+    }
+}
+
+/// Changes every line break to a `JC_LINE_ENDING_*` kind as one undo step.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jc_document_convert_line_endings(
+    handle: *mut JcDocument,
+    kind: i32,
+    out: *mut *mut JcEditList,
+) -> JcStatus {
+    guard(|| {
+        let target = match kind {
+            JC_LINE_ENDING_CRLF => LineEnding::CrLf,
+            JC_LINE_ENDING_LF => LineEnding::Lf,
+            JC_LINE_ENDING_CR => LineEnding::Cr,
+            _ => return Err(Failure::invalid("Unknown line ending.")),
+        };
+        let edits = unsafe { document(handle) }?.document.convert_line_endings(target)?;
+        unsafe { write_out(out, edit_list(edits)) }
+    })
+}
+
+/// Replaces the match at `start..end`, which must still be a whole match of the query.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jc_document_replace_match(
+    handle: *mut JcDocument,
+    query: *const JcQuery,
+    replacement: JcStr,
+    start: usize,
+    end: usize,
+    out: *mut *mut JcEditList,
+) -> JcStatus {
+    guard(|| {
+        let d = unsafe { document(handle) }?;
+        let query = unsafe { read_query(query) }?;
+        let replacement = unsafe { replacement.read() }?;
+        let edits = d.document.replace_match(&query, replacement, start, end)?;
+        unsafe { write_out(out, edit_list(edits)) }
+    })
+}
+
+/// Starts a search of a copy of the text. Fails at once when the pattern is empty or invalid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jc_search_begin(
+    handle: *mut JcDocument,
+    query: *const JcQuery,
+    out: *mut *mut JcSearch,
+) -> JcStatus {
+    guard(|| {
+        let d = unsafe { document(handle) }?;
+        let job = d.document.begin_search(&unsafe { read_query(query) }?)?;
+        unsafe { write_out(out, Box::into_raw(Box::new(JcSearch { job, ranges: Vec::new() }))) }
+    })
+}
+
+/// Searches. Any thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jc_search_run(search: *mut JcSearch) -> JcStatus {
+    guard(|| {
+        let s = unsafe { job(search, "search") }?;
+        s.job.run();
+        s.ranges = s.job.matches().iter().map(|r| JcRange { start: r.start, end: r.end }).collect();
+        Ok(())
+    })
+}
+
+/// The matches, valid until the search is destroyed, whether there were more than the limit, and
+/// the revision of the text searched.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jc_search_results(
+    search: *mut JcSearch,
+    matches: *mut *const JcRange,
+    count: *mut usize,
+    truncated: *mut u8,
+    revision: *mut u64,
+) -> JcStatus {
+    guard(|| {
+        let s = unsafe { job(search, "search") }?;
+        unsafe {
+            write_out(matches, s.ranges.as_ptr())?;
+            write_out(count, s.ranges.len())?;
+            write_out(truncated, s.job.truncated().into())?;
+            write_out(revision, s.job.revision())
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jc_search_destroy(search: *mut JcSearch) {
+    unsafe { destroy(search) }
+}
+
+/// Starts Replace all on a copy of the text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jc_replace_begin(
+    handle: *mut JcDocument,
+    query: *const JcQuery,
+    replacement: JcStr,
+    out: *mut *mut JcReplace,
+) -> JcStatus {
+    guard(|| {
+        let d = unsafe { document(handle) }?;
+        let query = unsafe { read_query(query) }?;
+        let job = d.document.begin_replace_all(&query, unsafe { replacement.read() }?)?;
+        unsafe { write_out(out, Box::into_raw(Box::new(JcReplace { job }))) }
+    })
+}
+
+/// Computes the replacements. Any thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jc_replace_run(replace: *mut JcReplace) -> JcStatus {
+    guard(|| {
+        unsafe { job(replace, "replace") }?.job.run();
+        Ok(())
+    })
+}
+
+/// Applies the replacements as one undo step; JC_STALE when the document changed meanwhile.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jc_replace_finish(
+    handle: *mut JcDocument,
+    replace: *mut JcReplace,
+    out: *mut *mut JcEditList,
+    replaced: *mut usize,
+) -> JcStatus {
+    guard(|| {
+        let d = unsafe { document(handle) }?;
+        let r = unsafe { job(replace, "replace") }?;
+        let edits = d.document.finish_replace_all(&r.job)?;
+        unsafe {
+            write_out(replaced, r.job.count())?;
+            write_out(out, edit_list(edits))
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jc_replace_destroy(replace: *mut JcReplace) {
+    unsafe { destroy(replace) }
+}
+
+/// Starts reading the file again, as `encoding` or, with JC_ENCODING_KEEP, as detected.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jc_reload_begin(handle: *mut JcDocument, encoding: i32, out: *mut *mut JcReload) -> JcStatus {
+    guard(|| {
+        let job = unsafe { document(handle) }?.document.begin_reload(encoding_of(encoding)?)?;
+        unsafe { write_out(out, Box::into_raw(Box::new(JcReload { job }))) }
+    })
+}
+
+/// Reads and decodes the file. Any thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jc_reload_run(reload: *mut JcReload) -> JcStatus {
+    guard(|| {
+        unsafe { job(reload, "reload") }?.job.run();
+        Ok(())
+    })
+}
+
+/// Applies the file's text as one undo step and marks it saved; JC_STALE when the document
+/// changed meanwhile, JC_IO when the file could not be read.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jc_reload_finish(
+    handle: *mut JcDocument,
+    reload: *mut JcReload,
+    out: *mut *mut JcEditList,
+) -> JcStatus {
+    guard(|| {
+        let d = unsafe { document(handle) }?;
+        let edits = d.document.finish_reload(&mut unsafe { job(reload, "reload") }?.job)?;
+        unsafe { write_out(out, edit_list(edits)) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jc_reload_destroy(reload: *mut JcReload) {
+    unsafe { destroy(reload) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,6 +765,50 @@ mod tests {
         assert_eq!(unsafe { jc_save_begin(handle, JcStr::EMPTY, JC_ENCODING_KEEP, &mut save) }, JC_INVALID_ARGUMENT);
         let mut opened = ptr::null_mut();
         assert_eq!(unsafe { jc_document_open(JcStr::of("Z:\\missing\\none.txt"), &mut opened) }, JC_IO);
+        unsafe { jc_document_destroy(handle) };
+    }
+
+    #[test]
+    fn search_replace_and_convert_through_the_interface() {
+        let mut handle = ptr::null_mut();
+        assert_eq!(unsafe { jc_document_create(JcStr::of("one two one\r\n"), &mut handle) }, JC_OK);
+        let query = JcQuery { pattern: JcStr::of("one"), regex: 0, match_case: 1, whole_word: 1 };
+
+        let mut search = ptr::null_mut();
+        assert_eq!(unsafe { jc_search_begin(handle, &query, &mut search) }, JC_OK);
+        assert_eq!(unsafe { jc_search_run(search) }, JC_OK);
+        let (mut matches, mut count, mut truncated, mut revision) = (ptr::null(), 0, 1, 99);
+        assert_eq!(
+            unsafe { jc_search_results(search, &mut matches, &mut count, &mut truncated, &mut revision) },
+            JC_OK
+        );
+        let found = unsafe { std::slice::from_raw_parts(matches, count) };
+        assert_eq!(found, &[JcRange { start: 0, end: 3 }, JcRange { start: 8, end: 11 }]);
+        assert_eq!((truncated, revision), (0, 0));
+        unsafe { jc_search_destroy(search) };
+
+        let mut list = ptr::null_mut();
+        assert_eq!(unsafe { jc_document_replace_match(handle, &query, JcStr::of("1"), 8, 11, &mut list) }, JC_OK);
+        unsafe { jc_edit_list_free(list) };
+        let mut replace = ptr::null_mut();
+        assert_eq!(unsafe { jc_replace_begin(handle, &query, JcStr::of("uno"), &mut replace) }, JC_OK);
+        assert_eq!(unsafe { jc_replace_run(replace) }, JC_OK);
+        let mut replaced = 0;
+        assert_eq!(unsafe { jc_replace_finish(handle, replace, &mut list, &mut replaced) }, JC_OK);
+        unsafe { jc_edit_list_free(list) };
+        unsafe { jc_replace_destroy(replace) };
+        assert_eq!(replaced, 1);
+        assert_eq!(unsafe { jc_document_convert_line_endings(handle, JC_LINE_ENDING_LF, &mut list) }, JC_OK);
+        unsafe { jc_edit_list_free(list) };
+        assert_eq!(text(handle), "uno two 1\n");
+
+        let bad = JcQuery { pattern: JcStr::of("("), regex: 1, match_case: 0, whole_word: 0 };
+        assert_eq!(unsafe { jc_search_begin(handle, &bad, &mut search) }, JC_INVALID_ARGUMENT);
+        let mut state = -1;
+        assert_eq!(unsafe { jc_document_disk_state(handle, &mut state) }, JC_OK);
+        assert_eq!(state, JC_DISK_UNCHANGED);
+        let mut reload = ptr::null_mut();
+        assert_eq!(unsafe { jc_reload_begin(handle, JC_ENCODING_KEEP, &mut reload) }, JC_INVALID_ARGUMENT);
         unsafe { jc_document_destroy(handle) };
     }
 }

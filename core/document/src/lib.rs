@@ -8,8 +8,11 @@
 //!   line-ending detection and saving through a temporary file.
 //! - [`find`]: plain and regular-expression search and replace-all within one text.
 //! - [`folder`]: find in files across a folder.
+//! - [`commands`]: search, replace, reload and line-ending conversion of a whole document, the
+//!   slow parts as jobs that run on another thread.
 //! - [`Document`]: one open document, and [`SaveJob`], which writes a copy of it on another thread.
 
+pub mod commands;
 pub mod file;
 pub mod find;
 pub mod folder;
@@ -19,7 +22,9 @@ use std::path::{Path, PathBuf};
 
 use ropey::Rope;
 
+pub use commands::{DiskState, ReloadJob, ReplaceJob, SearchJob};
 pub use file::{Encoding, FileStamp, LineEnding, LineEndings};
+pub use find::Query;
 pub use session::{Edit, Origin, Session, SessionError, Unit};
 
 /// One open document: its session and where it came from.

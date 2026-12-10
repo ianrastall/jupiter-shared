@@ -1,11 +1,11 @@
 cmake_minimum_required(VERSION 3.28)
-project(JupiterShared VERSION 0.1.0 LANGUAGES C CXX)
+project(JupiterShared VERSION 0.2.0 LANGUAGES C CXX)
 
 # Standalone, jupiter-shared fetches titania-ui for its build conventions, tests and the proof app.
 # Inside an app (FetchContent), the app has already done this and only the libraries are added:
 #   jupiter::core        the Rust document core through jupiter/core.h and core.hpp
-#   jupiter::viewmodels  DocumentViewModel (Qt Core)
-#   jupiter::editor      SourceEditor, Scintilla bound to a DocumentViewModel (Qt Widgets)
+#   jupiter::viewmodels  DocumentViewModel, WorkspaceViewModel, RecentFiles (Qt Core)
+#   jupiter::editor      SourceEditor, FindBar, MessageStrip and DocumentTabs (Qt Widgets, titania::ui)
 #   jupiter::scintilla, jupiter::lexilla
 if(PROJECT_IS_TOP_LEVEL)
     include(FetchContent)
@@ -25,11 +25,13 @@ include(cmake/Cargo.cmake)
 add_subdirectory(core)
 
 if(TITANIA_BUILD_GUI)
+    if(PROJECT_IS_TOP_LEVEL)
+        add_subdirectory("${titania_ui_SOURCE_DIR}" "${titania_ui_BINARY_DIR}")
+    endif()
     include(cmake/Scintilla.cmake)
     add_subdirectory(viewmodels)
     add_subdirectory(editor)
     if(PROJECT_IS_TOP_LEVEL)
-        add_subdirectory("${titania_ui_SOURCE_DIR}" "${titania_ui_BINARY_DIR}")
         add_subdirectory(proof)
     endif()
 endif()

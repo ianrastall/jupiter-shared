@@ -8,6 +8,7 @@
 // - Edits the document originates (undo, redo, commands) are applied with reporting suppressed.
 // - Colours and the fixed-width font come from the application's palette and font, so the shared
 //   Titania theme applies; nothing here names a colour.
+// - The document's search matches are marked in the text; selectMatch() steps through them.
 
 #include <jupiter/core.hpp>
 #include <jupiter/document_view_model.hpp>
@@ -47,6 +48,27 @@ public:
     void setContextActions(const QList<QAction*>& actions);
 
     [[nodiscard]] bool hasSelection() const;
+    // The main selection as byte positions, start <= end.
+    [[nodiscard]] core::Range selection() const;
+    // The selected text when it is one line, for seeding the find field; empty otherwise.
+    [[nodiscard]] QString selectedLine() const;
+    [[nodiscard]] int lineCount() const;
+
+    // Selects the next (or previous) match of the document's search after (or before) the
+    // selection, wrapping past the end. Returns the match's index, or -1 when there is none.
+    int selectMatch(bool forward, bool* wrapped = nullptr);
+    // Selects the first match at or after `position`, wrapping. Returns its index or -1.
+    int selectMatchFrom(std::size_t position);
+    // The index of the match that is exactly the selection, or -1.
+    [[nodiscard]] int currentMatchIndex() const;
+    // Moves the caret to the start of a one-based line and shows it.
+    void goToLine(int line);
+
+    void setWordWrap(bool wrap);
+    [[nodiscard]] bool wordWrap() const;
+    // Scintilla's zoom: points added to every font size, -10 to 20.
+    void setZoomLevel(int level);
+    [[nodiscard]] int zoomLevel() const;
 
 public slots:
     void undo();
@@ -76,7 +98,10 @@ private:
     void onUpdateUi(Scintilla::Update updated);
     void flushPending();
     void loadText();
-    void applyEdits(const std::vector<core::Edit>& edits);
+    void applyEdits(const std::vector<core::Edit>& edits, bool moveCaret);
+    void updateSearchMarks();
+    void select(const core::Range& range);
+    void showLine(std::size_t position);
     void applyLook();
     void updateLineNumberWidth();
     void updateNewLine();

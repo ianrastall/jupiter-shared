@@ -21,7 +21,7 @@ add_test(NAME core.cpp COMMAND core_tests)
 if(TITANIA_BUILD_GUI)
     find_package(Qt6 REQUIRED COMPONENTS Test)
 
-    add_executable(viewmodel_tests viewmodels/document_view_model_test.cpp)
+    add_executable(viewmodel_tests viewmodels/document_view_model_test.cpp viewmodels/workspace_view_model_test.cpp)
     target_link_libraries(viewmodel_tests PRIVATE jupiter::viewmodels Qt6::Test Catch2::Catch2)
     titania_set_warnings(viewmodel_tests)
     add_test(NAME viewmodels.document COMMAND viewmodel_tests)

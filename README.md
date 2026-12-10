@@ -4,16 +4,16 @@ The shared library of the Jupiter editors: JupiterEdit, JupiterMD and JupiterHTM
 
 | Target | Contents |
 | --- | --- |
-| `jupiter::core` | The Rust document core (`core/document`, `core/bridge`) seen through `jupiter/core.h` and the C++ wrapper `jupiter/core.hpp`: sessions, undo, encodings, line endings, saving through a temporary file |
-| `jupiter::viewmodels` | `jupiter::DocumentViewModel` (Qt Core): one open document, opened and saved on the thread pool |
-| `jupiter::editor` | `jupiter::SourceEditor` (Qt Widgets): Scintilla bound to a `DocumentViewModel`, themed from the Titania palette |
+| `jupiter::core` | The Rust document core (`core/document`, `core/bridge`) seen through `jupiter/core.h` and the C++ wrapper `jupiter/core.hpp`: sessions, undo, encodings, line endings, saving through a temporary file, search, replace, reload |
+| `jupiter::viewmodels` | Qt Core: `DocumentViewModel` (one open document; opening, saving, reloading, search and Replace all on the thread pool; the file watched for changes), `WorkspaceViewModel` (the documents of a window), `RecentFiles` |
+| `jupiter::editor` | Qt Widgets and `titania::ui`: `SourceEditor` (Scintilla bound to a `DocumentViewModel`, themed from the Titania palette), `DocumentTabs`, `FindBar`, `MessageStrip` |
 | `jupiter::scintilla`, `jupiter::lexilla` | Scintilla 5.6.7 with its Qt layer and Lexilla 5.4.6, built from the pinned release archives |
 
 ## Use from an app
 
 ```cmake
 set(JUPITER_SHARED_REPOSITORY "https://github.com/ianrastall/jupiter-shared.git" CACHE STRING "jupiter-shared Git repository")
-FetchContent_Declare(jupiter_shared GIT_REPOSITORY "${JUPITER_SHARED_REPOSITORY}" GIT_TAG v0.1.0)
+FetchContent_Declare(jupiter_shared GIT_REPOSITORY "${JUPITER_SHARED_REPOSITORY}" GIT_TAG v0.2.0)
 FetchContent_MakeAvailable(jupiter_shared)
 target_link_libraries(app PRIVATE jupiter::editor)
 ```

@@ -62,6 +62,21 @@ pub fn decode(bytes: &[u8]) -> Decoded {
     }
 }
 
+/// Decodes bytes as one chosen encoding (Reopen with encoding), skipping that encoding's byte
+/// order mark if the file has one. Invalid sequences become U+FFFD and make the result lossy.
+pub fn decode_as(bytes: &[u8], encoding: Encoding) -> Decoded {
+    let (decoder, rest) = match encoding {
+        Encoding::Utf8 | Encoding::Utf8Bom => {
+            (encoding_rs::UTF_8, bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes))
+        }
+        Encoding::Utf16Le => (encoding_rs::UTF_16LE, bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes)),
+        Encoding::Utf16Be => (encoding_rs::UTF_16BE, bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(bytes)),
+        Encoding::Windows1252 => (encoding_rs::WINDOWS_1252, bytes),
+    };
+    let (text, lossy) = decoder.decode_without_bom_handling(rest);
+    Decoded { text: text.into_owned(), encoding, lossy }
+}
+
 /// Encodes text for saving. Fails, naming the first character, when the encoding cannot hold it.
 pub fn encode(text: &str, encoding: Encoding) -> Result<Vec<u8>, String> {
     encode_chunks(std::iter::once(text), encoding)
