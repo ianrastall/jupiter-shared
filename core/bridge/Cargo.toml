@@ -1,0 +1,19 @@
+[package]
+name = "jupiter_bridge"
+description = "The internal C interface between the Jupiter document core and the C++ view models (core/include/jupiter/core.h)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# staticlib for apps that need only the shared core; rlib so an app with its own domain crate can
+# build one staticlib that re-exports these functions beside its own.
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+jupiter_document.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

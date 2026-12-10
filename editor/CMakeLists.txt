@@ -1,0 +1,6 @@
+add_library(jupiter_editor STATIC src/source_editor.cpp include/jupiter/source_editor.hpp)
+add_library(jupiter::editor ALIAS jupiter_editor)
+target_include_directories(jupiter_editor PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(jupiter_editor PUBLIC jupiter::viewmodels jupiter::scintilla Qt6::Widgets)
+set_target_properties(jupiter_editor PROPERTIES AUTOMOC ON)
+titania_set_warnings(jupiter_editor WARNINGS_AS_ERRORS)

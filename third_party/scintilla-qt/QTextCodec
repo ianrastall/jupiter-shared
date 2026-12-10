@@ -1,0 +1,54 @@
+#pragma once
+
+// The part of Qt 5's QTextCodec that Scintilla's Qt layer uses, over Qt 6's QStringConverter, so
+// Scintilla builds without the Core5Compat module (cmake/Scintilla.cmake). Scintilla reaches it
+// only for documents that are not UTF-8. A character set Qt 6 cannot convert falls back to
+// Latin-1, where Core5Compat would have converted it; the Jupiter editors never select one.
+
+#include <QByteArray>
+#include <QString>
+#include <QStringConverter>
+#include <QStringDecoder>
+#include <QStringEncoder>
+
+#include <array>
+
+class QTextCodec {
+public:
+    static QTextCodec* codecForName(const char* name)
+    {
+        static std::array<QTextCodec, QStringConverter::LastEncoding + 1> codecs = [] {
+            std::array<QTextCodec, QStringConverter::LastEncoding + 1> all{};
+            for (std::size_t i = 0; i < all.size(); ++i)
+                all[i].m_encoding = static_cast<QStringConverter::Encoding>(i);
+            return all;
+        }();
+        const auto encoding = QStringConverter::encodingForName(name ? name : "UTF-8");
+        return &codecs[static_cast<std::size_t>(encoding.value_or(QStringConverter::Latin1))];
+    }
+
+    QString toUnicode(const char* data, int length) const
+    {
+        QStringDecoder decoder(m_encoding, QStringConverter::Flag::Stateless);
+        return decoder.decode(QByteArrayView(data, length));
+    }
+
+    QString toUnicode(const QByteArray& data) const { return toUnicode(data.constData(), static_cast<int>(data.size())); }
+
+    QByteArray fromUnicode(const QString& text) const
+    {
+        QStringEncoder encoder(m_encoding, QStringConverter::Flag::Stateless);
+        return encoder.encode(text);
+    }
+
+    bool canEncode(const QString& text) const
+    {
+        QStringEncoder encoder(m_encoding, QStringConverter::Flag::Stateless | QStringConverter::Flag::ConvertInvalidToNull);
+        const QByteArray bytes = encoder.encode(text);
+        Q_UNUSED(bytes);
+        return !encoder.hasError();
+    }
+
+private:
+    QStringConverter::Encoding m_encoding = QStringConverter::Utf8;
+};

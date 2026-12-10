@@ -1,0 +1,16 @@
+[package]
+name = "jupiter_document"
+description = "The Jupiter editors' document session: authoritative text, revisions, undo, file encodings, saving and search."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+encoding_rs.workspace = true
+regex.workspace = true
+ropey.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
