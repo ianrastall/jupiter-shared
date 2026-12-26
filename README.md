@@ -1,6 +1,6 @@
 # jupiter-shared
 
-The shared library of the Jupiter editors: JupiterEdit, JupiterMD and JupiterHTML. Each app fetches it at a pinned tag, as it fetches `titania-ui`. [The plan](docs/plan.md) records the earlier Jupiter Edit family, the decisions, the design and the order of work.
+Jupiter uses this library for the document session, view models and source editor. It pins a release tag, as it does for `titania-ui`. [The plan](docs/plan.md) records the editor workspaces and the order of work.
 
 | Target | Contents |
 | --- | --- |
